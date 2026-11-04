@@ -1,0 +1,107 @@
+name: xaga-boot-latest-ksu
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_ref:
+        description: "KernelSU/SukiSU 引用 (main=最新CI, 或 tag 如 v1.0.1)"
+        required: false
+        default: "main"
+      ksu_flavor:
+        description: "root 管理器"
+        required: false
+        default: "kernelsu"
+        type: choice
+        options:
+          - kernelsu
+          - sukisu
+      replace_dtb:
+        description: "是否同时替换 boot 内的 dtb (出问题时选 false)"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (含 boot/boot-stock.img)
+        uses: actions/checkout@v4
+
+      # ---------- 1. 拉取 ESK 内核源码 (xaga, android12-5.10, 5.10.255) ----------
+      - name: Clone ESK kernel source
+        run: |
+          git clone --depth=50 https://github.com/ESK-Project/android_kernel_xiaomi_mt6895.git kernel
+          cd kernel
+          git log --oneline -1
+
+      # ---------- 2. 注入最新版 root 管理器内核侧代码 ----------
+      - name: Inject KernelSU / SukiSU-Ultra
+        run: |
+          cd kernel
+          if [ "${{ github.event.inputs.ksu_flavor }}" = "sukisu" ]; then
+            BASE="https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh"
+          else
+            BASE="https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh"
+          fi
+          curl -LSs "$BASE" | bash -s "${{ github.event.inputs.ksu_ref || 'main' }}"
+          ls drivers/kernelsu >/dev/null && echo "kernelsu injected OK"
+
+      # ---------- 3. defconfig 追加 KSU 依赖 ----------
+      - name: Enable KSU in defconfig
+        run: |
+          cd kernel
+          cat >> arch/arm64/configs/vendor/xaga.config <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_LTO_NONE=y
+          EOF
+
+      # ---------- 4. 编译内核 ----------
+      - name: Build kernel
+        run: |
+          cd kernel
+          export PATH=/usr/lib/llvm-18/bin:$PATH
+          scripts/kconfig/merge_config.sh -m -r \
+            arch/arm64/configs/gki_defconfig \
+            arch/arm64/configs/vendor/xiaomi_mt6895.config \
+            arch/arm64/configs/vendor/xaga.config
+          mkdir -p out
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 -j$(nproc) \
+            Image.gz vendor/mediatek/mt6895.dtb
+          ls -lh out/arch/arm64/boot/Image.gz
+          ls -lh out/arch/arm64/boot/dts/vendor/mediatek/mt6895.dtb
+
+      # ---------- 5. 获取 magiskboot (解包/重打包 boot.img) ----------
+      - name: Download magiskboot
+        run: |
+          APK_URL=$(curl -s https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | grep browser_download_url | grep -o 'https://[^"]*Magisk-[^"]*\.apk' | head -1)
+          echo "Magisk APK: $APK_URL"
+          curl -sL -o magisk.apk "$APK_URL"
+          unzip -j -o magisk.apk 'lib/x86_64/libmagiskboot.so' -d .
+          mv libmagiskboot.so magiskboot
+          chmod +x magiskboot
+          ./magiskboot 2>&1 | head -3 || true
+
+      # ---------- 6. 解包原版 boot.img -> 替换 kernel/dtb -> 重打包 ----------
+      - name: Repack boot.img with new kernel
+        run: |
+          test -f boot/boot-stock.img || { echo "::error::缺少 boot/boot-stock.img，请先把原版 boot.img 传到仓库 boot/ 目录"; exit 1; }
+          ./magiskboot unpack boot/boot-stock.img
+          echo "-- unpack 产物 --"; ls -lh
+          # magiskboot unpack 时已自动解压 gzip 内核，得到裸 Image；直接覆盖
+          cp kernel/out/arch/arm64/boot/Image.gz kernel
+          if [ "${{ github.event.inputs.replace_dtb }}" = "true" ] && [ -f dtb ]; then
+            cp kernel/out/arch/arm64/boot/dts/vendor/mediatek/mt6895.dtb dtb
+          fi
+          ./magiskboot repack boot/boot-stock.img xaga-ksu-boot.img
+          ls -lh xaga-ksu-boot.img
+
+      # ---------- 7. 上传产物 ----------
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-ksu-boot
+          path: xaga-ksu-boot.img
