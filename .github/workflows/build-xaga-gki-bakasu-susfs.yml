@@ -63,12 +63,18 @@ jobs:
 
       - name: 准备交换空间（全 LTO 链接峰值内存高）
         run: |
+          set -e
+          free -h
+          df -h / /mnt
           SWAP_GB=$(free -g | awk '/^Swap:/{print $2}')
           if [ "${SWAP_GB:-0}" -lt 8 ]; then
-            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+            # runner 自带的 /swapfile 可能已被占用（Text file busy），改用 /mnt 下的独立文件
+            SWAPFILE=/mnt/swapfile-gki
+            sudo rm -f "$SWAPFILE"
+            sudo fallocate -l 16G "$SWAPFILE" || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count=16384 status=none
+            sudo chmod 600 "$SWAPFILE"
+            sudo mkswap "$SWAPFILE"
+            sudo swapon "$SWAPFILE" || echo "::warning::swapon 失败，将依赖现有内存继续"
           fi
           free -h
 
