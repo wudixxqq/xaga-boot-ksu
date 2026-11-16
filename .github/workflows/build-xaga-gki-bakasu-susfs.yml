@@ -1,0 +1,321 @@
+name: xaga GKI BakaSU+SUSFS Boot
+
+# 为红米 Note 11T Pro (xaga / MT6895) 构建 GKI 通用内核 + BakaSU + SUSFS，
+# 并回打成与原厂 boot.img 结构完全一致的可刷写镜像。
+#
+# 关键点：
+#  - 内核源码固定为 GKI KMI android12-9 冻结点（81e7418c6466，5.10.168），
+#    与设备原厂内核同源，保证 /vendor 下 227 个模块的 modversions CRC 与 vermagic 匹配；
+#  - 工具链使用 AOSP clang r416183b（与原厂 CONFIG_CC_VERSION_TEXT 一致）；
+#  - 必须传 CROSS_COMPILE=aarch64-linux-gnu-，否则 Kconfig 探测宏会退化到 host 目标，
+#    导致 LTO/CFI/KASAN_HW_TAGS/PTR_AUTH 等选项全部失效；
+#  - 版本串用 .scmversion 复现原厂 release，保证 vendor 模块 vermagic 校验通过。
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernelsu_ref:
+        description: "BakaSU 分支或提交（main / v4.2.0-rc3 / commit）"
+        required: false
+        default: "main"
+      enable_susfs:
+        description: "集成 SUSFS"
+        required: false
+        type: boolean
+        default: true
+      susfs_ref:
+        description: "susfs4ksu 分支"
+        required: false
+        default: "gki-android12-5.10"
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: aosp-mirror/kernel_common
+  KERNEL_BRANCH: android12-5.10
+  KERNEL_COMMIT: 81e7418c6466ca1c3c6fc4a173fc4e2073a91af1
+  CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+  CLANG_BRANCH: lineage-20.0
+  CROSS_COMPILE: aarch64-linux-gnu-
+  # 原厂 release：5.10.168-android12-9-00001-g81e7418c6466-ab10486262
+  SCMVERSION_SUFFIX: "-android12-9-00001-g81e7418c6466-ab10486262"
+  KBUILD_BUILD_TIMESTAMP: "Wed Jul 12 13:56:37 UTC 2023"
+  STOCK_BOOT: boot/boot-stock.img
+  OUT_BOOT: xaga-gki-bakasu-susfs-boot.img
+
+jobs:
+  build:
+    name: build-xaga-gki-boot
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: 检出仓库（提供原厂 boot 底包）
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zstd \
+            unzip ccache git git-lfs python3 python-is-python3 rsync
+          python --version
+
+      - name: 准备交换空间（全 LTO 链接峰值内存高）
+        run: |
+          SWAP_GB=$(free -g | awk '/^Swap:/{print $2}')
+          if [ "${SWAP_GB:-0}" -lt 8 ]; then
+            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          free -h
+
+      - name: 获取内核源码（固定 KMI android12-9 提交）
+        run: |
+          set -e
+          mkdir -p common
+          cd common
+          git init -q
+          git remote add origin "https://github.com/${KERNEL_REPO}.git"
+          git fetch --depth 1 origin "${KERNEL_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='commit=%H%ndate=%ad%nsubject=%s' --date=iso
+          # 复现原厂版本串（优先于 git describe，避免 dirty 后缀）
+          echo "${SCMVERSION_SUFFIX}" > .scmversion
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile | head -3
+
+      - name: 获取 clang r416183b 工具链
+        run: |
+          set -e
+          curl -fL --retry 3 -o clang.tar.gz \
+            "https://codeload.github.com/${CLANG_REPO}/tar.gz/refs/heads/${CLANG_BRANCH}"
+          mkdir -p clang && tar -xzf clang.tar.gz -C clang --strip-components=1
+          chmod +x clang/bin/*
+          clang/bin/clang --version | head -2
+          clang/bin/ld.lld --version | head -1
+          echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
+
+      - name: 注入 BakaSU
+        run: |
+          set -e
+          cd common
+          curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s -- "${{ inputs.kernelsu_ref }}"
+          test -e drivers/kernelsu/Kconfig
+          git -C KernelSU log -1 --format='bakasu=%H %ad' --date=iso
+          grep -c 'config KSU_SUSFS' KernelSU/kernel/Kconfig
+
+      - name: 应用 SUSFS 补丁
+        if: ${{ inputs.enable_susfs }}
+        run: |
+          set -e
+          git clone --depth 1 -b "${{ inputs.susfs_ref }}" https://gitlab.com/simonpunk/susfs4ksu.git
+          cd common
+          PATCH=../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch
+          if patch -p1 --forward --batch < "$PATCH"; then
+            echo "SUSFS 主补丁应用成功"
+          else
+            echo "::warning::SUSFS 主补丁存在 hunk 失败，交由校验步骤判定完整性"
+          fi
+          cp -f ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -f ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          test -f fs/susfs.c || { echo "::error::fs/susfs.c 缺失，SUSFS 未正确集成"; exit 1; }
+          test -f include/linux/susfs_def.h || { echo "::error::include/linux/susfs_def.h 缺失"; exit 1; }
+          # 主补丁必须真正把 susfs 钩子打进 fs/ 各调用点，否则内核能编译但隐藏功能不生效
+          HOOKED=$(grep -rl 'susfs' fs/ --include='*.c' | wc -l)
+          echo "含 susfs 钩子的 fs 源文件数: $HOOKED"
+          if [ "$HOOKED" -lt 3 ]; then
+            echo "::error::SUSFS 钩子未打入 fs/ 调用点（仅存在 susfs.c 主体），补丁应用不完整"
+            grep -rl 'susfs' fs/ --include='*.c' || true
+            exit 1
+          fi
+
+      - name: 配置内核（gki_defconfig + BakaSU + SUSFS）
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          MAKEARGS="O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE"
+          make $MAKEARGS gki_defconfig
+          scripts/config --file out/.config -e KSU
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            scripts/config --file out/.config \
+              -e KSU_SUSFS \
+              -e KSU_SUSFS_SUS_PATH \
+              -e KSU_SUSFS_SUS_MOUNT \
+              -e KSU_SUSFS_SUS_KSTAT \
+              -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_ENABLE_LOG \
+              -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e KSU_SUSFS_OPEN_REDIRECT \
+              -e KSU_SUSFS_SUS_MAP
+          fi
+          make $MAKEARGS olddefconfig
+          echo "--- 关键配置 ---"
+          grep -E 'CONFIG_(KSU|KSU_SUSFS[A-Z_]*|LTO_CLANG_FULL|CFI_CLANG|MODVERSIONS|MODULE_SCMVERSION|LOCALVERSION|KPROBES)=|^# CONFIG_LOCALVERSION_AUTO' out/.config
+          echo "--- kernelrelease ---"
+          make $MAKEARGS -s kernelrelease
+
+      - name: 编译 Image（LTO full + CFI）
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export KBUILD_BUILD_USER=build-user
+          export KBUILD_BUILD_HOST=build-host
+          export KBUILD_BUILD_VERSION=1
+          export KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP"
+          make O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=$CROSS_COMPILE -j"$(nproc)" Image
+          ls -la out/arch/arm64/boot/Image
+
+      - name: 校验内核产物
+        run: |
+          set -e
+          cd common
+          test -f out/arch/arm64/boot/Image
+          echo "--- 内核符号检查 ---"
+          strings out/arch/arm64/boot/Image | grep -m3 -E 'KernelSU|ksu_handle_execveat' || true
+          strings out/arch/arm64/boot/Image | grep -m2 -E 'susfs|SUSFS' || true
+          echo "--- 内核 banner ---"
+          strings out/arch/arm64/boot/Image | grep -m1 'Linux version'
+
+      - name: 回打成 boot.img（magiskboot）
+        run: |
+          set -e
+          curl -fL --retry 3 -o magisk.apk \
+            "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
+          unzip -o -q magisk.apk "lib/x86_64/libmagiskboot.so" -d magiskboot_pkg
+          cp magiskboot_pkg/lib/x86_64/libmagiskboot.so magiskboot
+          chmod +x magiskboot
+          mkdir -p work && cd work
+          cp "../$STOCK_BOOT" stock-boot.img
+          ../magiskboot unpack stock-boot.img
+          ls -la
+          cp ../common/out/arch/arm64/boot/Image kernel
+          ../magiskboot repack stock-boot.img "../$OUT_BOOT"
+          cd ..
+          # 与参考分区保持等长（参考 boot.img 为 64MiB）
+          STOCK_SIZE=$(stat -c %s "$STOCK_BOOT")
+          truncate -s "$STOCK_SIZE" "$OUT_BOOT"
+          ls -la "$OUT_BOOT"
+
+      - name: 校验 boot.img 完整性与可引导性
+        run: |
+          set -e
+          python3 - "$STOCK_BOOT" "$OUT_BOOT" "${{ inputs.enable_susfs }}" <<'PY'
+          import gzip, io, struct, sys, hashlib
+
+          stock_path, out_path, need_susfs = sys.argv[1], sys.argv[2], sys.argv[3] == 'true'
+
+          def read_header(path):
+              d = open(path, 'rb').read(16384)
+              if d[:8] != b'ANDROID!':
+                  raise SystemExit(f'[FAIL] {path} 缺少 ANDROID! 魔数')
+              hdr = {
+                  'kernel_size': struct.unpack('<I', d[8:12])[0],
+                  'ramdisk_size': struct.unpack('<I', d[12:16])[0],
+                  'os_version': struct.unpack('<I', d[16:20])[0],
+                  'header_size': struct.unpack('<I', d[20:24])[0],
+                  'header_version': struct.unpack('<I', d[40:44])[0],
+              }
+              return d, hdr
+
+          def extract_kernel(path):
+              d = open(path, 'rb').read()
+              _, h = read_header(path)
+              off = h['header_size']
+              blob = d[off:off + h['kernel_size']]
+              if blob[:2] == b'\x1f\x8b':
+                  blob = gzip.decompress(blob)
+              return blob, h
+
+          def ikconfig(blob):
+              s = blob.find(b'IKCFG_ST')
+              e = blob.find(b'IKCFG_ED')
+              if s < 0 or e < 0:
+                  return ''
+              import zlib
+              return zlib.decompress(blob[s + 8:e]).decode('utf-8', 'replace')
+
+          stock_size = len(open(stock_path, 'rb').read())
+          out_size = len(open(out_path, 'rb').read())
+          _, sh = read_header(stock_path)
+          _, oh = read_header(out_path)
+
+          print(f'[INFO] stock: v{sh["header_version"]} hdr={sh["header_size"]} kernel={sh["kernel_size"]} ramdisk={sh["ramdisk_size"]} size={stock_size}')
+          print(f'[INFO] out  : v{oh["header_version"]} hdr={oh["header_size"]} kernel={oh["kernel_size"]} ramdisk={oh["ramdisk_size"]} size={out_size}')
+
+          errors = []
+          if oh['header_version'] != sh['header_version']:
+              errors.append(f'header_version 不一致: {oh["header_version"]} != {sh["header_version"]}')
+          if oh['header_size'] != sh['header_size']:
+              errors.append(f'header_size 不一致: {oh["header_size"]} != {sh["header_size"]}')
+          if oh['ramdisk_size'] != sh['ramdisk_size']:
+              errors.append(f'ramdisk 大小被改动: {oh["ramdisk_size"]} != {sh["ramdisk_size"]}')
+          if oh['os_version'] != sh['os_version']:
+              errors.append(f'os_version 不一致')
+          if out_size != stock_size:
+              errors.append(f'镜像长度与参考不一致: {out_size} != {stock_size}')
+          if oh['kernel_size'] <= 0:
+              errors.append('kernel_size 非法')
+
+          blob, _ = extract_kernel(out_path)
+          print(f'[INFO] 解压后内核大小: {len(blob)} 字节')
+          if b'Linux version 5.10.168-android12-9-00001-g81e7418c6466-ab10486262' not in blob:
+              errors.append('内核 banner 版本串与原厂不匹配（vendor 模块 vermagic 会校验失败）')
+          else:
+              print('[OK] 内核 banner 版本串与原厂一致')
+
+          cfg = ikconfig(blob)
+          if not cfg:
+              errors.append('无法从内核提取 IKCONFIG')
+          else:
+              def val(k):
+                  for line in cfg.splitlines():
+                      if line.startswith(k + '='):
+                          return line.split('=', 1)[1]
+                  return None
+              must = {
+                  'CONFIG_KSU': 'y',
+                  'CONFIG_LTO_CLANG_FULL': 'y',
+                  'CONFIG_CFI_CLANG': 'y',
+                  'CONFIG_MODVERSIONS': 'y',
+                  'CONFIG_MODULE_SCMVERSION': 'y',
+              }
+              if need_susfs:
+                  must['CONFIG_KSU_SUSFS'] = 'y'
+              for k, expect in must.items():
+                  got = val(k)
+                  if got != expect:
+                      errors.append(f'{k}={got}，期望 {expect}')
+                  else:
+                      print(f'[OK] {k}={got}')
+              if need_susfs and val('CONFIG_KSU_SUSFS') == 'y':
+                  for k in ('CONFIG_KSU_SUSFS_SUS_PATH', 'CONFIG_KSU_SUSFS_SUS_MOUNT',
+                            'CONFIG_KSU_SUSFS_SUS_KSTAT', 'CONFIG_KSU_SUSFS_SPOOF_UNAME'):
+                      if val(k) != 'y':
+                          errors.append(f'{k} 未启用')
+                      else:
+                          print(f'[OK] {k}=y')
+
+          if b'KernelSU' not in blob:
+              errors.append('内核中未找到 KernelSU 标识字符串')
+
+          if errors:
+              for e in errors:
+                  print(f'[FAIL] {e}')
+              raise SystemExit(1)
+          print('[PASS] boot.img 完整性与可引导性校验通过')
+          print('[INFO] sha256 =', hashlib.sha256(open(out_path, 'rb').read()).hexdigest())
+          PY
+
+      - name: 上传 boot.img 构件
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-gki-bakasu-susfs-boot
+          path: ${{ env.OUT_BOOT }}
+          if-no-files-found: error
+          retention-days: 30
