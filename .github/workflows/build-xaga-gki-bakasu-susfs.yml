@@ -247,18 +247,24 @@ jobs:
           def extract_kernel(path):
               d = open(path, 'rb').read()
               _, h = read_header(path)
-              blob = d[h['header_size']:h['header_size'] + h['kernel_size']]
+              # v3/v4: kernel 数据从第二个页(4096)开始，header_size 字段不可用作偏移
+              off = 4096 if h['header_version'] >= 3 else h['header_size']
+              blob = d[off:off + h['kernel_size']]
               if blob[:2] == b'\x1f\x8b':
                   blob = gzip.decompress(blob)
               return blob, h
 
           def ikconfig(blob):
-              import zlib
               s = blob.find(b'IKCFG_ST')
               e = blob.find(b'IKCFG_ED')
               if s < 0 or e < 0:
                   return ''
-              return zlib.decompress(blob[s + 8:e]).decode('utf-8', 'replace')
+              g = blob[s + 8:e]
+              try:
+                  return gzip.decompress(g).decode('utf-8', 'replace')
+              except Exception:
+                  import zlib
+                  return zlib.decompress(g).decode('utf-8', 'replace')
 
           stock_size = len(open(stock_path, 'rb').read())
           out_size = len(open(out_path, 'rb').read())
