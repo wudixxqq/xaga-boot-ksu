@@ -12,7 +12,7 @@ on:
       finasu_ref:
         description: "FinaSU 分支或 tag（dev / v2.0.4）"
         required: false
-        default: "dev"
+        default: "562c77199"
       enable_susfs:
         description: "集成 SUSFS"
         required: false
@@ -93,9 +93,12 @@ jobs:
           set -e
           cd common
           curl -fLSs "https://raw.githubusercontent.com/LyraVoid/FinaSU/master/kernel/setup.sh" -o finasu_setup.sh
-          FINASU_REF="${{ inputs.finasu_ref || 'dev' }}" sh finasu_setup.sh
+          FINASU_REF="${{ inputs.finasu_ref || '562c77199' }}" sh finasu_setup.sh
           test -e drivers/kernelsu/Kconfig
           git -C FinaSU log -1 --format='finasu=%H %ad' --date=iso
+          # UAPI 配对守卫：官方 v2.0.4 管理器内置 ksud 为 UAPI 6，
+          # dev HEAD(12-13+) 已 bump 到 7 会报 "UAPI version mismatch: kernel=7, ksud=6"
+          grep -q 'KERNEL_SU_UAPI_VERSION = 6' FinaSU/uapi/supercall.h || echo "::warning::内核 UAPI 非 6，需搭配对应版本管理器"
           echo "--- SUSFS 符号数:"
           grep -c 'SUSFS' FinaSU/kernel/Kconfig
 
