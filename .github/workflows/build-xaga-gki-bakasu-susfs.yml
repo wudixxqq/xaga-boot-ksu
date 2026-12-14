@@ -120,7 +120,7 @@ jobs:
           grep -c 'config KSU_SUSFS' KernelSU/kernel/Kconfig
 
       - name: 应用 SUSFS 补丁
-        if: ${{ inputs.enable_susfs != false }}
+        if: ${{ inputs.enable_susfs != 'false' }}
         run: |
           set -e
           git clone --depth 1 -b "${{ inputs.susfs_ref || 'gki-android12-5.10' }}" https://gitlab.com/simonpunk/susfs4ksu.git
@@ -172,7 +172,7 @@ jobs:
           mkdir -p out
           cp "../$STOCK_CFG" out/.config
           scripts/config --file out/.config -e KSU
-          if [ "${{ inputs.enable_susfs != false }}" = "true" ]; then
+          if [ "${{ inputs.enable_susfs != 'false' }}" = "true" ]; then
             scripts/config --file out/.config \
               -e KSU_SUSFS \
               -e KSU_SUSFS_SUS_PATH \
@@ -227,7 +227,7 @@ jobs:
       - name: 校验 boot.img 完整性与可引导性
         run: |
           set -e
-          python3 - "$STOCK_BOOT" "$OUT_BOOT" "${{ inputs.enable_susfs != false }}" <<'PY'
+          python3 - "$STOCK_BOOT" "$OUT_BOOT" "${{ inputs.enable_susfs != 'false' }}" <<'PY'
           import gzip, struct, sys, hashlib
 
           stock_path, out_path, need_susfs = sys.argv[1], sys.argv[2], sys.argv[3] == 'true'
