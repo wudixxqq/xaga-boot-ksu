@@ -1,18 +1,21 @@
 name: xaga GKI SukiSU-Nova+KPM+SUSFS Boot
 
-# 与 build-xaga-sukisu-nova-susfs.yml 相同基线，额外开启 CONFIG_KPM
-# （SukiSU 内核补丁模块加载器，可跑 sepolicy 注入 / binder hook 等 KPM 模块）。
-# 源固定 Gitea 主仓库 main 分支（最新 CI 驱动线，KPM 走 KSU_IOCTL_EXTENSION UAPI，
-# 必须配 main 线管理器，否则管理器显示"不支持KPM"），SUSFS 启用。
+# 与 build-xaga-sukisu-nova-susfs.yml 相同基线，额外开启 CONFIG_KPM。
+# 源固定 Gitea 主仓库 builtin 分支：唯一同时满足
+#   ① 原生 KSU_SUSFS 配置 + 传统 ksu_handle_* hook（兼容 simonpunk susfs4ksu 源码补丁）
+#   ② CONFIG_KPM 且 extension.c 注册 KSU_EXTENSION_KPM（与 main 线同一套 extension ioctl ABI）
+# 的分支。main 线改用全新 syscall_hook_manager 架构、不导出 ksu_handle_*，无法链接
+# susfs4ksu 补丁（Run#5 已证实）。经核对 builtin 与 main 的 KSU_EXTENSION_* 枚举/
+# ksu_extension_kpm_ops 完全一致，故 builtin 内核可被 main 线管理器（如 35192）识别 KPM。
 # 注意：Nova 的 Kconfig 标注 KPM "可能影响系统稳定性"，默认 n，此处显式开启。
 
 on:
   workflow_dispatch:
     inputs:
       novasu_ref:
-        description: "SukiSU 分支（main=最新CI线，配 manager-ci 管理器；builtin=内置线）"
+        description: "SukiSU 分支（builtin=内置线，唯一兼容 susfs4ksu 源码补丁且带 KPM）"
         required: false
-        default: "main"
+        default: "builtin"
       susfs_ref:
         description: "susfs4ksu 分支"
         required: false
@@ -29,7 +32,7 @@ env:
   KERNEL_REPO: aosp-mirror/kernel_common
   KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
   NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
-  NOVASU_REF: main
+  NOVASU_REF: builtin
   CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
   CLANG_BRANCH: lineage-20.0
   CROSS_COMPILE: aarch64-linux-gnu-
