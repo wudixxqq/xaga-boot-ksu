@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       novasu_ref:
-        description: "SukiSU-Nova 分支或提交（builtin / dev / tag）"
+        description: "SukiSU-Nova 分支或提交（dev=最新CI线 / builtin=内置线 / tag）"
         required: false
-        default: "builtin"
+        default: "dev"
       enable_susfs:
         description: "集成 SUSFS"
         required: false
@@ -93,11 +93,11 @@ jobs:
           clang/bin/clang --version | head -1
           echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
 
-      - name: 注入 SukiSU-Nova（builtin 分支，等效 setup.sh）
+      - name: 注入 SukiSU-Nova（等效 setup.sh；必须全量 clone 保证 KSU_VERSION 计数正确）
         run: |
           set -e
           cd common
-          git clone --depth 50 -b "${{ inputs.novasu_ref || 'builtin' }}" "https://github.com/${NOVASU_REPO}.git" KernelSU
+          git clone -b "${{ inputs.novasu_ref || 'dev' }}" "https://github.com/${NOVASU_REPO}.git" KernelSU
           cd KernelSU
           git log -1 --format='novasu=%H %ad' --date=iso
           cd ..
@@ -105,8 +105,14 @@ jobs:
           grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           test -e drivers/kernelsu/Kconfig
-          echo "--- SUSFS 符号数:"
-          grep -c 'SUSFS' KernelSU/kernel/Kconfig
+          # dev 线 SUSFS 由 Kbuild 无条件编入(extension/susfs_extension.o)；
+          # builtin 线才有 CONFIG_KSU_SUSFS 开关。据此决定配置与校验方式
+          if grep -q 'config KSU_SUSFS' KernelSU/kernel/Kconfig; then
+            echo "SUSFS_KCONFIG=true" >> "$GITHUB_ENV"
+          else
+            echo "SUSFS_KCONFIG=false" >> "$GITHUB_ENV"
+            grep -n 'susfs_extension' KernelSU/kernel/Kbuild
+          fi
 
       - name: 应用 SUSFS 补丁
         if: ${{ inputs.enable_susfs != 'false' }}
@@ -135,7 +141,7 @@ jobs:
           mkdir -p out
           cp "../$STOCK_CFG" out/.config
           scripts/config --file out/.config -e KSU
-          if [ "${{ inputs.enable_susfs != 'false' }}" = "true" ]; then
+          if [ "${{ inputs.enable_susfs != 'false' }}" = "true" ] && [ "$SUSFS_KCONFIG" = "true" ]; then
             scripts/config --file out/.config \
               -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT \
               -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME \
@@ -224,7 +230,8 @@ jobs:
               must = {'CONFIG_KSU':'y','CONFIG_LTO_CLANG_FULL':'y','CONFIG_CFI_CLANG':'y',
                       'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_KASAN_HW_TAGS':'y',
                       'CONFIG_MODVERSIONS':'y','CONFIG_ASM_MODVERSIONS':'y','CONFIG_MODULE_SCMVERSION':'y'}
-              if need_susfs: must['CONFIG_KSU_SUSFS']='y'
+              if need_susfs and __import__('os').environ.get('SUSFS_KCONFIG') == 'true':
+                  must['CONFIG_KSU_SUSFS']='y'
               for k,v in must.items():
                   got = val(k)
                   if got != v: errors.append(f'{k}={got} 期望 {v}')
