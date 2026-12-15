@@ -2,7 +2,8 @@ name: xaga GKI SukiSU-Nova+KPM+SUSFS Boot
 
 # 与 build-xaga-sukisu-nova-susfs.yml 相同基线，额外开启 CONFIG_KPM
 # （SukiSU 内核补丁模块加载器，可跑 sepolicy 注入 / binder hook 等 KPM 模块）。
-# 源固定 Gitea 主仓库 builtin 分支（最新 CI 驱动线），SUSFS 启用。
+# 源固定 Gitea 主仓库 main 分支（最新 CI 驱动线，KPM 走 KSU_IOCTL_EXTENSION UAPI，
+# 必须配 main 线管理器，否则管理器显示"不支持KPM"），SUSFS 启用。
 # 注意：Nova 的 Kconfig 标注 KPM "可能影响系统稳定性"，默认 n，此处显式开启。
 
 on:
@@ -84,13 +85,41 @@ jobs:
           clang/bin/clang --version | head -1
           echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
 
-      - name: 注入 SukiSU-Nova（Gitea builtin，全量 clone）
+      - name: 注入 SukiSU-Nova（Gitea，全量 clone + 重试）
         run: |
           set -e
           cd common
-          git clone -b "${{ inputs.novasu_ref || env.NOVASU_REF }}" "$NOVASU_URL" KernelSU
+          # 全量 clone 是版本公式所需（KSU_VERSION = 30000 + rev-list count + 996），
+          # 不能浅克隆。Gitea 偶发网络抖动，加重试 + 调大 HTTP 缓冲。
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 60
+          REF="${{ inputs.novasu_ref || env.NOVASU_REF }}"
+          attempt=0
+          until [ "$attempt" -ge 4 ]; do
+            attempt=$((attempt+1))
+            echo "=== clone attempt $attempt (ref=$REF) ==="
+            rm -rf KernelSU
+            # 先试 blob:none 部分克隆：commit 历史完整（rev-list count 不受影响），
+            # 只按需拉取工作区 blob，传输量小、成功率高。
+            if git clone --filter=blob:none -b "$REF" "$NOVASU_URL" KernelSU; then
+              echo "=== clone OK on attempt $attempt (blob:none) ==="
+              break
+            fi
+            echo "partial clone failed, retrying in 10s..."
+            sleep 10
+          done
+          if [ ! -d KernelSU/.git ]; then
+            # 兜底：服务器不支持 filter 时退回全量克隆
+            echo "=== fallback: full clone ==="
+            rm -rf KernelSU
+            git clone -b "$REF" "$NOVASU_URL" KernelSU
+          fi
           cd KernelSU
           git log -1 --format='novasu=%H %ad' --date=iso
+          CNT=$(git rev-list --count HEAD)
+          echo "rev-list count = $CNT"
+          test "$CNT" -gt 1000 || { echo "FATAL: history incomplete, version formula would break"; exit 1; }
           cd ..
           ln -sfn ../KernelSU/kernel drivers/kernelsu
           grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
