@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       novasu_ref:
-        description: "SukiSU 分支（Gitea 主仓库：builtin / main / clean_code）"
+        description: "SukiSU 分支（main=最新CI线，配 manager-ci 管理器；builtin=内置线）"
         required: false
-        default: "builtin"
+        default: "main"
       susfs_ref:
         description: "susfs4ksu 分支"
         required: false
@@ -28,7 +28,7 @@ env:
   KERNEL_REPO: aosp-mirror/kernel_common
   KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
   NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
-  NOVASU_REF: builtin
+  NOVASU_REF: main
   CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
   CLANG_BRANCH: lineage-20.0
   CROSS_COMPILE: aarch64-linux-gnu-
@@ -210,11 +210,14 @@ jobs:
                   for ln in cfg.splitlines():
                       if ln.startswith(k+'='): return ln.split('=',1)[1]
                   return None
-              must = {'CONFIG_KSU':'y','CONFIG_KPM':'y','CONFIG_KSU_SUSFS':'y',
+              must = {'CONFIG_KSU':'y','CONFIG_KPM':'y',
                       'CONFIG_KALLSYMS_ALL':'y',
                       'CONFIG_LTO_CLANG_FULL':'y','CONFIG_CFI_CLANG':'y',
                       'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_KASAN_HW_TAGS':'y',
                       'CONFIG_MODVERSIONS':'y','CONFIG_ASM_MODVERSIONS':'y','CONFIG_MODULE_SCMVERSION':'y'}
+              # builtin 线才有 KSU_SUSFS 符号；main 线 susfs 由 Kbuild 无条件编入
+              if __import__('os').environ.get('SUSFS_KCONFIG') == 'true':
+                  must['CONFIG_KSU_SUSFS']='y'
               for k,v in must.items():
                   got = val(k)
                   if got != v: errors.append(f'{k}={got} 期望 {v}')
