@@ -137,14 +137,19 @@ jobs:
             scripts/config --file out/.config \
               -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT \
               -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_ENABLE_LOG \
               -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
               -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP \
               -e KSU_SUSFS_PRIORITY_UID_FILTER
+            # 官方唯一实测过的内置组合是 SUSFS Inline 后端（preinit fd 注入依赖其
+            # 直接调用点；Tracepoint 后端下管理器拿不到驱动 fd，报"未安装"）
+            scripts/config --file out/.config -e KSU_HOOK_SUSFS_INLINE
           fi
           scripts/config --file out/.config -d TRIM_UNUSED_KSYMS -u UNUSED_KSYMS_WHITELIST
           make $MAKEARGS olddefconfig
           echo "--- 关键 ABI 配置:"
-          grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KSU_HOOK_TRACEPOINT|CONFIG_LTO_CLANG_FULL|CONFIG_CFI_CLANG|CONFIG_SHADOW_CALL_STACK|CONFIG_KASAN_HW_TAGS|CONFIG_MODVERSIONS|CONFIG_MODULE_SCMVERSION)=' out/.config || true
+          grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KSU_HOOK_SUSFS_INLINE|CONFIG_KSU_HOOK_TRACEPOINT|CONFIG_LTO_CLANG_FULL|CONFIG_CFI_CLANG|CONFIG_SHADOW_CALL_STACK|CONFIG_KASAN_HW_TAGS|CONFIG_MODVERSIONS|CONFIG_MODULE_SCMVERSION)=' out/.config || true
+          grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y' out/.config && ! grep -q '^CONFIG_KSU_HOOK_TRACEPOINT=y' out/.config && echo "BACKEND_INLINE_OK"
           echo "--- kernelrelease:"
           make $MAKEARGS -s kernelrelease
 
@@ -225,7 +230,9 @@ jobs:
               must = {'CONFIG_KSU':'y','CONFIG_LTO_CLANG_FULL':'y','CONFIG_CFI_CLANG':'y',
                       'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_KASAN_HW_TAGS':'y',
                       'CONFIG_MODVERSIONS':'y','CONFIG_ASM_MODVERSIONS':'y','CONFIG_MODULE_SCMVERSION':'y'}
-              if need_susfs: must['CONFIG_KSU_SUSFS']='y'
+              if need_susfs:
+                  must['CONFIG_KSU_SUSFS']='y'
+                  must['CONFIG_KSU_HOOK_SUSFS_INLINE']='y'
               for k,v in must.items():
                   got = val(k)
                   if got != v: errors.append(f'{k}={got} 期望 {v}')
