@@ -1,0 +1,237 @@
+name: xaga GKI SukiSU-Nova+KPM+SUSFS Boot
+
+# 与 build-xaga-sukisu-nova-susfs.yml 相同基线，额外开启 CONFIG_KPM
+# （SukiSU 内核补丁模块加载器，可跑 sepolicy 注入 / binder hook 等 KPM 模块）。
+# 源固定 Gitea 主仓库 builtin 分支（最新 CI 驱动线），SUSFS 启用。
+# 注意：Nova 的 Kconfig 标注 KPM "可能影响系统稳定性"，默认 n，此处显式开启。
+
+on:
+  workflow_dispatch:
+    inputs:
+      novasu_ref:
+        description: "SukiSU 分支（Gitea 主仓库：builtin / main / clean_code）"
+        required: false
+        default: "builtin"
+      susfs_ref:
+        description: "susfs4ksu 分支"
+        required: false
+        default: "gki-android12-5.10"
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-xaga-sukisu-nova-kpm-susfs.yml'
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: aosp-mirror/kernel_common
+  KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
+  NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+  NOVASU_REF: builtin
+  CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+  CLANG_BRANCH: lineage-20.0
+  CROSS_COMPILE: aarch64-linux-gnu-
+  SCMVERSION_SUFFIX: "-android12-9-00019-g4ea09a298bb4-ab12292661"
+  KBUILD_BUILD_TIMESTAMP: "Wed Aug 28 22:16:09 UTC 2024"
+  STOCK_BOOT: boot/boot-hos205.img
+  STOCK_CFG: cfg_os205_stock.txt
+  OUT_BOOT: xaga-hos2-sukisu-nova-kpm-susfs-boot.img
+
+jobs:
+  build:
+    name: build-xaga-sukisu-nova-kpm
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zstd unzip python3 python-is-python3 rsync
+
+      - name: 准备交换空间
+        run: |
+          set -e
+          SWAP_GB=$(free -g | awk '/^Swap:/{print $2}')
+          if [ "${SWAP_GB:-0}" -lt 8 ]; then
+            sudo rm -f /mnt/swapfile-gki
+            sudo fallocate -l 16G /mnt/swapfile-gki
+            sudo chmod 600 /mnt/swapfile-gki
+            sudo mkswap /mnt/swapfile-gki
+            sudo swapon /mnt/swapfile-gki || true
+          fi
+          free -h
+
+      - name: 获取内核源码（HyperOS 2 原厂提交）
+        run: |
+          set -e
+          mkdir -p common && cd common
+          git init -q
+          git remote add origin "https://github.com/${KERNEL_REPO}.git"
+          git fetch --depth 1 origin "${KERNEL_COMMIT}"
+          git checkout -q FETCH_HEAD
+          echo "${SCMVERSION_SUFFIX}" > .scmversion
+
+      - name: 获取 clang r416183b 工具链
+        run: |
+          set -e
+          curl -fL --retry 3 -o clang.tar.gz "https://codeload.github.com/${CLANG_REPO}/tar.gz/refs/heads/${CLANG_BRANCH}"
+          mkdir -p clang && tar -xzf clang.tar.gz -C clang --strip-components=1
+          chmod +x clang/bin/*
+          clang/bin/clang --version | head -1
+          echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
+
+      - name: 注入 SukiSU-Nova（Gitea builtin，全量 clone）
+        run: |
+          set -e
+          cd common
+          git clone -b "${{ inputs.novasu_ref || env.NOVASU_REF }}" "$NOVASU_URL" KernelSU
+          cd KernelSU
+          git log -1 --format='novasu=%H %ad' --date=iso
+          cd ..
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          test -e drivers/kernelsu/Kconfig
+          grep -q 'config KPM' KernelSU/kernel/Kconfig && echo "KPM_SYMBOL_OK"
+          grep -q 'config KSU_SUSFS' KernelSU/kernel/Kconfig && echo "SUSFS_KCONFIG=true" >> "$GITHUB_ENV"
+
+      - name: 应用 SUSFS 补丁
+        run: |
+          set -e
+          git clone --depth 1 -b "${{ inputs.susfs_ref || 'gki-android12-5.10' }}" https://gitlab.com/simonpunk/susfs4ksu.git
+          cd common
+          patch -p1 --forward --batch < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch
+          cp -f ../susfs4ksu/kernel_patches/fs/* fs/
+          cp -f ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          test -f fs/susfs.c
+          if ! grep -q 'VMA_PAD_START' include/linux/susfs_def.h; then
+            printf '\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif\n' >> include/linux/susfs_def.h
+            echo VMA_PAD_START_COMPAT_ADDED
+          fi
+          HOOKED=$(grep -rl 'susfs' fs/ --include='*.c' | wc -l)
+          echo "含 susfs 钩子的 fs 源文件数: $HOOKED"
+          test "$HOOKED" -ge 3
+
+      - name: 配置内核（原厂 config + Nova + KPM + SUSFS）
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          MAKEARGS="O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE"
+          mkdir -p out
+          cp "../$STOCK_CFG" out/.config
+          scripts/config --file out/.config -e KSU -e KPM
+          if [ "$SUSFS_KCONFIG" = "true" ]; then
+            scripts/config --file out/.config \
+              -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT \
+              -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP
+          fi
+          scripts/config --file out/.config -d TRIM_UNUSED_KSYMS -u UNUSED_KSYMS_WHITELIST
+          make $MAKEARGS olddefconfig
+          echo "--- 关键 ABI 配置:"
+          grep -E '^(CONFIG_KSU|CONFIG_KPM|CONFIG_KSU_SUSFS|CONFIG_KALLSYMS_ALL|CONFIG_LTO_CLANG_FULL|CONFIG_CFI_CLANG|CONFIG_SHADOW_CALL_STACK|CONFIG_KASAN_HW_TAGS|CONFIG_MODVERSIONS|CONFIG_MODULE_SCMVERSION)=' out/.config || true
+          echo "--- kernelrelease:"
+          make $MAKEARGS -s kernelrelease
+
+      - name: 编译 Image
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host KBUILD_BUILD_VERSION=1
+          export KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP"
+          make O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE -j"$(nproc)" Image
+          ls -la out/arch/arm64/boot/Image
+
+      - name: 回打成 boot.img
+        run: |
+          set -e
+          curl -fL --retry 3 -o magisk.apk "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
+          unzip -o -q magisk.apk "lib/x86_64/libmagiskboot.so" -d magiskboot_pkg
+          cp magiskboot_pkg/lib/x86_64/libmagiskboot.so magiskboot && chmod +x magiskboot
+          mkdir -p work && cd work
+          cp "../$STOCK_BOOT" stock-boot.img
+          ../magiskboot unpack stock-boot.img
+          cp ../common/out/arch/arm64/boot/Image kernel
+          ../magiskboot repack stock-boot.img "../$OUT_BOOT"
+          cd ..
+          truncate -s "$(stat -c %s "$STOCK_BOOT")" "$OUT_BOOT"
+
+      - name: 校验 boot.img
+        run: |
+          set -e
+          python3 - "$STOCK_BOOT" "$OUT_BOOT" <<'PY'
+          import gzip, struct, sys, hashlib
+          stock_path, out_path = sys.argv[1], sys.argv[2]
+          def read_header(path):
+              d = open(path, 'rb').read(16384)
+              assert d[:8] == b'ANDROID!', f'{path} 缺少 ANDROID!'
+              return {'kernel_size': struct.unpack('<I', d[8:12])[0],
+                      'ramdisk_size': struct.unpack('<I', d[12:16])[0],
+                      'os_version': struct.unpack('<I', d[16:20])[0],
+                      'header_size': struct.unpack('<I', d[20:24])[0],
+                      'header_version': struct.unpack('<I', d[40:44])[0]}
+          def extract_kernel(path):
+              d = open(path, 'rb').read()
+              h = read_header(path)
+              off = 4096 if h['header_version'] >= 3 else h['header_size']
+              blob = d[off:off + h['kernel_size']]
+              if blob[:2] == b'\x1f\x8b':
+                  blob = gzip.decompress(blob)
+              return blob, h
+          def ikconfig(blob):
+              s = blob.find(b'IKCFG_ST'); e = blob.find(b'IKCFG_ED')
+              if s < 0 or e < 0: return ''
+              g = blob[s+8:e]
+              try: return gzip.decompress(g).decode('utf-8','replace')
+              except Exception:
+                  import zlib; return zlib.decompress(g).decode('utf-8','replace')
+          sh, oh = read_header(stock_path), read_header(out_path)
+          stock_size = len(open(stock_path,'rb').read()); out_size = len(open(out_path,'rb').read())
+          errors = []
+          for k in ('header_version','header_size','ramdisk_size','os_version'):
+              if oh[k] != sh[k]: errors.append(f'{k} 不一致')
+          if out_size != stock_size: errors.append('镜像长度不一致')
+          blob, _ = extract_kernel(out_path)
+          if b'Linux version 5.10.209-android12-9-00019-g4ea09a298bb4-ab12292661' not in blob:
+              errors.append('banner 与 HyperOS 2 原厂不匹配')
+          else:
+              print('[OK] banner 一致')
+          cfg = ikconfig(blob)
+          if not cfg: errors.append('无法提取 IKCONFIG')
+          else:
+              def val(k):
+                  for ln in cfg.splitlines():
+                      if ln.startswith(k+'='): return ln.split('=',1)[1]
+                  return None
+              must = {'CONFIG_KSU':'y','CONFIG_KPM':'y','CONFIG_KSU_SUSFS':'y',
+                      'CONFIG_KALLSYMS_ALL':'y',
+                      'CONFIG_LTO_CLANG_FULL':'y','CONFIG_CFI_CLANG':'y',
+                      'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_KASAN_HW_TAGS':'y',
+                      'CONFIG_MODVERSIONS':'y','CONFIG_ASM_MODVERSIONS':'y','CONFIG_MODULE_SCMVERSION':'y'}
+              for k,v in must.items():
+                  got = val(k)
+                  if got != v: errors.append(f'{k}={got} 期望 {v}')
+                  else: print(f'[OK] {k}={got}')
+          if b'kernelsu' not in blob and b'KernelSU' not in blob: errors.append('未找到 KernelSU 标识')
+          if b'susfs_' not in blob: errors.append('未找到 SUSFS 符号')
+          if b'kpm' not in blob.lower(): errors.append('未找到 KPM 符号')
+          if errors:
+              [print('[FAIL]', e) for e in errors]
+              raise SystemExit(1)
+          print('[PASS] 校验通过 sha256=', hashlib.sha256(open(out_path,'rb').read()).hexdigest())
+          PY
+
+      - name: 上传构件
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-hos2-sukisu-nova-kpm-susfs-boot
+          path: ${{ env.OUT_BOOT }}
+          if-no-files-found: error
+          retention-days: 30
