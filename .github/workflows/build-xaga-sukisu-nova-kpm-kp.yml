@@ -1,0 +1,258 @@
+name: xaga GKI SukiSU-Nova+KPM+KernelPatch Boot
+
+# Nova main 线内核(CONFIG_KSU=y + CONFIG_KPM=y) + 官方 SukiSU_KernelPatch_patch
+# 的 patch_linux 工具,把 KernelPatch(kpimg)注入编译好的 Image。
+# 真机日志证明:仅 CONFIG_KPM=y 时 ksud kpm list 返回 EOPNOTSUPP——
+# kpm.c 的 sukisu_kpm_bridge 要探测 sys_truncate 上的 KernelPatch 钩子
+# (期望返回 SUKISU_KPM_ABI_VERSION=2),必须注入 kpimg 才能点亮 KPM。
+# patch_linux 行为(main.cpp):读取当前目录 Image → kptools -p -s 123 注入
+# 内嵌 kpimg → 输出 oImage。superkey 固定 "123"(SukiSU 剪裁版)。
+# 不集成 SUSFS(main 线为模块化设计,源码补丁不兼容)。
+
+on:
+  workflow_dispatch:
+    inputs:
+      novasu_ref:
+        description: "SukiSU 分支"
+        required: false
+        default: "main"
+      kp_tag:
+        description: "SukiSU_KernelPatch_patch release tag"
+        required: false
+        default: "kpm-ci"
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-xaga-sukisu-nova-kpm-kp.yml'
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO: aosp-mirror/kernel_common
+  KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
+  NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+  NOVASU_REF: main
+  KP_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch/releases/download
+  KP_TAG: kpm-ci
+  CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+  CLANG_BRANCH: lineage-20.0
+  CROSS_COMPILE: aarch64-linux-gnu-
+  SCMVERSION_SUFFIX: "-android12-9-00019-g4ea09a298bb4-ab12292661"
+  KBUILD_BUILD_TIMESTAMP: "Wed Aug 28 22:16:09 UTC 2024"
+  STOCK_BOOT: boot/boot-hos205.img
+  STOCK_CFG: cfg_os205_stock.txt
+  OUT_BOOT: xaga-hos2-sukisu-nova-kpm-kp-boot.img
+
+jobs:
+  build:
+    name: build-xaga-sukisu-nova-kpm-kp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev zstd unzip python3 python-is-python3 rsync
+
+      - name: 准备交换空间
+        run: |
+          set -e
+          SWAP_GB=$(free -g | awk '/^Swap:/{print $2}')
+          if [ "${SWAP_GB:-0}" -lt 8 ]; then
+            sudo rm -f /mnt/swapfile-gki
+            sudo fallocate -l 16G /mnt/swapfile-gki
+            sudo chmod 600 /mnt/swapfile-gki
+            sudo mkswap /mnt/swapfile-gki
+            sudo swapon /mnt/swapfile-gki || true
+          fi
+          free -h
+
+      - name: 获取内核源码（HyperOS 2 原厂提交）
+        run: |
+          set -e
+          mkdir -p common && cd common
+          git init -q
+          git remote add origin "https://github.com/${KERNEL_REPO}.git"
+          git fetch --depth 1 origin "${KERNEL_COMMIT}"
+          git checkout -q FETCH_HEAD
+          echo "${SCMVERSION_SUFFIX}" > .scmversion
+
+      - name: 获取 clang r416183b 工具链
+        run: |
+          set -e
+          curl -fL --retry 3 -o clang.tar.gz "https://codeload.github.com/${CLANG_REPO}/tar.gz/refs/heads/${CLANG_BRANCH}"
+          mkdir -p clang && tar -xzf clang.tar.gz -C clang --strip-components=1
+          chmod +x clang/bin/*
+          clang/bin/clang --version | head -1
+          echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
+
+      - name: 注入 SukiSU-Nova main 线（官方 setup.sh 等效）
+        run: |
+          set -e
+          cd common
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 60
+          REF="${{ inputs.novasu_ref || env.NOVASU_REF }}"
+          attempt=0
+          until [ "$attempt" -ge 4 ]; do
+            attempt=$((attempt+1))
+            echo "=== clone attempt $attempt (ref=$REF) ==="
+            rm -rf KernelSU
+            if git clone --filter=blob:none -b "$REF" "$NOVASU_URL" KernelSU; then
+              echo "=== clone OK on attempt $attempt (blob:none) ==="
+              break
+            fi
+            echo "partial clone failed, retrying in 10s..."
+            sleep 10
+          done
+          if [ ! -d KernelSU/.git ]; then
+            echo "=== fallback: full clone ==="
+            rm -rf KernelSU
+            git clone -b "$REF" "$NOVASU_URL" KernelSU
+          fi
+          cd KernelSU
+          git log -1 --format='novasu=%H %ad' --date=iso
+          CNT=$(git rev-list --count HEAD)
+          echo "rev-list count = $CNT"
+          test "$CNT" -gt 1000 || { echo "FATAL: history incomplete"; exit 1; }
+          cd ..
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          test -e drivers/kernelsu/Kconfig
+          grep -q 'config KPM' KernelSU/kernel/Kconfig && echo "KPM_SYMBOL_OK"
+
+      - name: 配置内核（原厂 config + KSU + KPM）
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          MAKEARGS="O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE"
+          mkdir -p out
+          cp "../$STOCK_CFG" out/.config
+          scripts/config --file out/.config -e KSU -e KPM
+          scripts/config --file out/.config -d TRIM_UNUSED_KSYMS -u UNUSED_KSYMS_WHITELIST
+          make $MAKEARGS olddefconfig
+          grep -E '^(CONFIG_KSU|CONFIG_KPM|CONFIG_KPROBES|CONFIG_KALLSYMS_ALL|CONFIG_EXT4_FS|CONFIG_LTO_CLANG_FULL|CONFIG_CFI_CLANG|CONFIG_SHADOW_CALL_STACK|CONFIG_KASAN_HW_TAGS|CONFIG_MODVERSIONS|CONFIG_MODULE_SCMVERSION)=' out/.config || true
+          make $MAKEARGS -s kernelrelease
+
+      - name: 编译 Image
+        run: |
+          set -e
+          cd common
+          export PATH="$CLANG_DIR/bin:$PATH"
+          export KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host KBUILD_BUILD_VERSION=1
+          export KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP"
+          make O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE -j"$(nproc)" Image
+          ls -la out/arch/arm64/boot/Image
+          stat -c "Image size before KP: %s" out/arch/arm64/boot/Image
+
+      - name: 注入 KernelPatch（官方 patch_linux）
+        run: |
+          set -e
+          TAG="${{ inputs.kp_tag || env.KP_TAG }}"
+          curl -fL --retry 3 -o patch_linux "$KP_URL/$TAG/patch_linux"
+          curl -fL --retry 3 -o SHA256SUMS "$KP_URL/$TAG/SHA256SUMS"
+          grep " patch_linux$" SHA256SUMS | sha256sum -c -
+          chmod +x patch_linux
+          cd common/out/arch/arm64/boot
+          "$GITHUB_WORKSPACE/patch_linux"
+          test -f oImage || { echo "FATAL: patch_linux 未产出 oImage"; exit 1; }
+          stat -c "Image size after KP:  %s" oImage
+          BEFORE=$(stat -c %s Image)
+          AFTER=$(stat -c %s oImage)
+          test "$AFTER" -gt "$((BEFORE + 100000))" || { echo "FATAL: oImage 增长异常,注入疑似无效"; exit 1; }
+          mv -f oImage Image
+          echo "KERNELPATCH_INJECTED=true" >> "$GITHUB_ENV"
+
+      - name: 回打成 boot.img
+        run: |
+          set -e
+          curl -fL --retry 3 -o magisk.apk "https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
+          unzip -o -q magisk.apk "lib/x86_64/libmagiskboot.so" -d magiskboot_pkg
+          cp magiskboot_pkg/lib/x86_64/libmagiskboot.so magiskboot && chmod +x magiskboot
+          mkdir -p work && cd work
+          cp "../$STOCK_BOOT" stock-boot.img
+          ../magiskboot unpack stock-boot.img
+          cp ../common/out/arch/arm64/boot/Image kernel
+          ../magiskboot repack stock-boot.img "../$OUT_BOOT"
+          cd ..
+          truncate -s "$(stat -c %s "$STOCK_BOOT")" "$OUT_BOOT"
+
+      - name: 校验 boot.img
+        run: |
+          set -e
+          python3 - "$STOCK_BOOT" "$OUT_BOOT" <<'PY'
+          import gzip, struct, sys, hashlib
+          stock_path, out_path = sys.argv[1], sys.argv[2]
+          def read_header(path):
+              d = open(path, 'rb').read(16384)
+              assert d[:8] == b'ANDROID!', f'{path} 缺少 ANDROID!'
+              return {'kernel_size': struct.unpack('<I', d[8:12])[0],
+                      'ramdisk_size': struct.unpack('<I', d[12:16])[0],
+                      'os_version': struct.unpack('<I', d[16:20])[0],
+                      'header_size': struct.unpack('<I', d[20:24])[0],
+                      'header_version': struct.unpack('<I', d[40:44])[0]}
+          def extract_kernel(path):
+              d = open(path, 'rb').read()
+              h = read_header(path)
+              off = 4096 if h['header_version'] >= 3 else h['header_size']
+              blob = d[off:off + h['kernel_size']]
+              if blob[:2] == b'\x1f\x8b':
+                  blob = gzip.decompress(blob)
+              return blob, h
+          def ikconfig(blob):
+              s = blob.find(b'IKCFG_ST'); e = blob.find(b'IKCFG_ED')
+              if s < 0 or e < 0: return ''
+              g = blob[s+8:e]
+              try: return gzip.decompress(g).decode('utf-8','replace')
+              except Exception:
+                  import zlib; return zlib.decompress(g).decode('utf-8','replace')
+          sh, oh = read_header(stock_path), read_header(out_path)
+          stock_size = len(open(stock_path,'rb').read()); out_size = len(open(out_path,'rb').read())
+          errors = []
+          for k in ('header_version','ramdisk_size','os_version'):
+              if oh[k] != sh[k]: errors.append(f'{k} 不一致')
+          if out_size != stock_size: errors.append('镜像长度不一致')
+          blob, _ = extract_kernel(out_path)
+          if b'Linux version 5.10.209-android12-9-00019-g4ea09a298bb4-ab12292661' not in blob:
+              errors.append('banner 与 HyperOS 2 原厂不匹配')
+          else:
+              print('[OK] banner 一致')
+          cfg = ikconfig(blob)
+          if not cfg: errors.append('无法提取 IKCONFIG')
+          else:
+              def val(k):
+                  for ln in cfg.splitlines():
+                      if ln.startswith(k+'='): return ln.split('=',1)[1]
+                  return None
+              must = {'CONFIG_KSU':'y','CONFIG_KPM':'y',
+                      'CONFIG_KPROBES':'y','CONFIG_KALLSYMS_ALL':'y','CONFIG_EXT4_FS':'y',
+                      'CONFIG_LTO_CLANG_FULL':'y','CONFIG_CFI_CLANG':'y',
+                      'CONFIG_SHADOW_CALL_STACK':'y','CONFIG_KASAN_HW_TAGS':'y',
+                      'CONFIG_MODVERSIONS':'y','CONFIG_ASM_MODVERSIONS':'y','CONFIG_MODULE_SCMVERSION':'y'}
+              for k,v in must.items():
+                  got = val(k)
+                  if got != v: errors.append(f'{k}={got} 期望 {v}')
+                  else: print(f'[OK] {k}={got}')
+          if b'kernelsu' not in blob and b'KernelSU' not in blob: errors.append('未找到 KernelSU 标识')
+          if b'kpm' not in blob.lower(): errors.append('未找到 KPM 符号')
+          if b'KernelPatch' not in blob: errors.append('未找到 KernelPatch 注入痕迹')
+          if errors:
+              [print('[FAIL]', e) for e in errors]
+              raise SystemExit(1)
+          print('[PASS] 校验通过 sha256=', hashlib.sha256(open(out_path,'rb').read()).hexdigest())
+          PY
+
+      - name: 上传构件
+        uses: actions/upload-artifact@v4
+        with:
+          name: xaga-hos2-sukisu-nova-kpm-kp-boot
+          path: ${{ env.OUT_BOOT }}
+          if-no-files-found: error
+          retention-days: 30
