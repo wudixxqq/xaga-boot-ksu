@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       novasu_ref:
-        description: "SukiSU-Nova 分支或提交（dev=最新CI线 / builtin=内置线 / tag）"
+        description: "SukiSU 分支（Gitea 主仓库：builtin / main / clean_code）"
         required: false
-        default: "dev"
+        default: "builtin"
       enable_susfs:
         description: "集成 SUSFS"
         required: false
@@ -37,7 +37,9 @@ permissions:
 env:
   KERNEL_REPO: aosp-mirror/kernel_common
   KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
-  NOVASU_REPO: SukiSU-Nova/SukiSU-Nova
+  # 主仓库在 Gitea（GitHub 的 SukiSU-Nova 只是滞后镜像，落后近一个月）
+  NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
+  NOVASU_REF: builtin
   CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
   CLANG_BRANCH: lineage-20.0
   CROSS_COMPILE: aarch64-linux-gnu-
@@ -93,11 +95,11 @@ jobs:
           clang/bin/clang --version | head -1
           echo "CLANG_DIR=$PWD/clang" >> "$GITHUB_ENV"
 
-      - name: 注入 SukiSU-Nova（等效 setup.sh；必须全量 clone 保证 KSU_VERSION 计数正确）
+      - name: 注入 SukiSU-Nova（Gitea 主仓库 builtin 线；全量 clone 保证 KSU_VERSION 计数正确）
         run: |
           set -e
           cd common
-          git clone -b "${{ inputs.novasu_ref || 'dev' }}" "https://github.com/${NOVASU_REPO}.git" KernelSU
+          git clone -b "${{ inputs.novasu_ref || env.NOVASU_REF }}" "$NOVASU_URL" KernelSU
           cd KernelSU
           git log -1 --format='novasu=%H %ad' --date=iso
           cd ..
