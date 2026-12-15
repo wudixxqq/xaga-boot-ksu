@@ -6,18 +6,15 @@ name: xaga GKI SukiSU-Nova+KPM+SUSFS Boot (NoSymHide A/B)
 # root 读取 EINVAL）的元凶是否为符号隐藏选项。
 # 其余与 Run#6 完全一致（builtin + KPM + SUSFS + 官方 kpimg 注入）。
 
-# 与 build-xaga-sukisu-nova-susfs.yml 相同基线，额外开启 CONFIG_KPM + 注入 KernelPatch。
-# 源固定 Gitea 主仓库 builtin 分支：唯一同时满足
-#   ① 原生 KSU_SUSFS 配置 + 传统 ksu_handle_* hook（兼容 simonpunk susfs4ksu 源码补丁）
-#   ② CONFIG_KPM 且 extension.c 注册 KSU_EXTENSION_KPM
-# 的分支。main 线改用全新 syscall_hook_manager 架构、不导出 ksu_handle_*，无法链接
-# susfs4ksu 补丁（Run#5 已证实）。
-# 真机日志定论（Run#6 + main KPM-only 版均复现）：仅 CONFIG_KPM=y 时 ksud kpm list
-# 返回 EOPNOTSUPP(os error 95)——kpm.c 的 sukisu_kpm_bridge 要探测 sys_truncate 上的
-# KernelPatch 钩子（期望返回 SUKISU_KPM_ABI_VERSION=2），与分支无关。因此编译后必须
-# 用官方 SukiSU_KernelPatch_patch 的 patch_linux 把 kpimg 注入 Image 才能点亮 KPM。
-# patch_linux 行为：读取 cwd 的 Image → kptools -p -s 123 注入内嵌 kpimg → 输出 oImage。
-# 注意：Kconfig 标注 KPM "可能影响系统稳定性"，默认 n，此处显式开启。
+# A/B 实验变体（对照 Run#6 = build-xaga-sukisu-nova-kpm-susfs.yml）：
+# 唯一差异 = 不开启 CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS。
+# 目的：定位 Hunter "SELinux Policy Check INCONCLUSIVE"（/sys/fs/selinux/policy
+# root 读取 EINVAL）的元凶是否为符号隐藏选项。不做 kpimg 注入（用户已放弃
+# KPM，注入只影响 Image 二进制不影响本 A/B 变量）。
+# 其余与 Run#6 完全一致（builtin + KPM=y[builtin 默认] + SUSFS）。
+# 源固定 Gitea 主仓库 builtin 分支（唯一原生兼容 simonpunk susfs4ksu 源码补丁的线）。
+# 注意：builtin Kconfig 的 KPM 为 default y（会静默编入），本变体保持默认以维持
+# 与基线单变量可比；TrueNoKPM 变体（nokpm 工作流）才显式 -d KPM。
 
 on:
   workflow_dispatch:
@@ -43,8 +40,6 @@ env:
   KERNEL_COMMIT: 4ea09a298bb470d0572d130b19cfa797583cd2b0
   NOVASU_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU.git
   NOVASU_REF: builtin
-  KP_URL: https://git.zako.shirkneko.top:20004/shirkneko/SukiSU_KernelPatch_patch/releases/download
-  KP_TAG: kpm-ci
   CLANG_REPO: LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
   CLANG_BRANCH: lineage-20.0
   CROSS_COMPILE: aarch64-linux-gnu-
@@ -211,25 +206,6 @@ jobs:
           export KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP"
           make O=out ARCH=arm64 CC=clang HOSTCC=clang LLVM=1 LLVM_IAS=1 CROSS_COMPILE=$CROSS_COMPILE -j"$(nproc)" Image
           ls -la out/arch/arm64/boot/Image
-          stat -c "Image size before KP: %s" out/arch/arm64/boot/Image
-
-      - name: 注入 KernelPatch（官方 patch_linux）
-        run: |
-          set -e
-          TAG="${{ inputs.kp_tag || env.KP_TAG }}"
-          curl -fL --retry 3 -o patch_linux "$KP_URL/$TAG/patch_linux"
-          curl -fL --retry 3 -o SHA256SUMS "$KP_URL/$TAG/SHA256SUMS"
-          grep " patch_linux$" SHA256SUMS | sha256sum -c -
-          chmod +x patch_linux
-          cd common/out/arch/arm64/boot
-          "$GITHUB_WORKSPACE/patch_linux"
-          test -f oImage || { echo "FATAL: patch_linux 未产出 oImage"; exit 1; }
-          BEFORE=$(stat -c %s Image)
-          AFTER=$(stat -c %s oImage)
-          echo "Image: $BEFORE -> oImage: $AFTER (delta $((AFTER-BEFORE)))"
-          test "$AFTER" -gt "$((BEFORE + 100000))" || { echo "FATAL: oImage 增长异常,kpimg 注入疑似无效"; exit 1; }
-          mv -f oImage Image
-          echo "KERNELPATCH_INJECTED=true" >> "$GITHUB_ENV"
 
       - name: 回打成 boot.img
         run: |
@@ -307,7 +283,6 @@ jobs:
           if b'kernelsu' not in blob and b'KernelSU' not in blob: errors.append('未找到 KernelSU 标识')
           if b'susfs_' not in blob: errors.append('未找到 SUSFS 符号')
           if b'kpm' not in blob.lower(): errors.append('未找到 KPM 符号')
-          if b'KernelPatch' not in blob: errors.append('未找到 KernelPatch 注入痕迹')
           if errors:
               [print('[FAIL]', e) for e in errors]
               raise SystemExit(1)
