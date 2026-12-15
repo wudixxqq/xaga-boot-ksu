@@ -126,9 +126,26 @@ jobs:
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           test -e drivers/kernelsu/Kconfig
           grep -q 'config KPM' KernelSU/kernel/Kconfig && echo "KPM_SYMBOL_OK"
-          # main 线 Kconfig 无 KSU_SUSFS 符号（其 SUSFS 由 Kbuild 无条件编入），
-          # builtin 线才有；grep 未命中时不能让 set -e 杀掉整步。
-          grep -q 'config KSU_SUSFS' KernelSU/kernel/Kconfig && echo "SUSFS_KCONFIG=true" >> "$GITHUB_ENV" || true
+          # main 线 Kconfig 没有 KSU_SUSFS 系列符号（susfs_extension.c 只是占位 stub，
+          # 内核侧 SUSFS 全靠 susfs4ksu 补丁的 CONFIG_KSU_SUSFS* 守卫）。缺符号时
+          # olddefconfig 会丢弃这些项 → susfs.o 不编译。从 builtin 线提取完整
+          # "KernelSU - SUSFS" menu 块注入 main 线 Kconfig，再照常开启。
+          if ! grep -q 'config KSU_SUSFS' KernelSU/kernel/Kconfig; then
+            RAWBASE="${NOVASU_URL%.git}"
+            curl -fL --retry 3 -o /tmp/kcfg_builtin "$RAWBASE/raw/branch/builtin/kernel/Kconfig"
+            python3 - <<'PY'
+          import re
+          k = open("KernelSU/kernel/Kconfig").read()
+          b = open("/tmp/kcfg_builtin").read()
+          m = re.search(r'menu "KernelSU - SUSFS"[\s\S]*?\nendmenu\n', b)
+          assert m and "config KSU_SUSFS" in m.group(0), "SUSFS block not found in builtin Kconfig"
+          i = k.rstrip().rfind("endmenu")
+          assert i > 0, "no endmenu in main Kconfig"
+          open("KernelSU/kernel/Kconfig", "w").write(k[:i] + m.group(0) + "\n" + k[i:])
+          print("SUSFS_KCONFIG_INJECTED bytes=", len(m.group(0)))
+          PY
+          fi
+          grep -q 'config KSU_SUSFS' KernelSU/kernel/Kconfig && echo "SUSFS_KCONFIG=true" >> "$GITHUB_ENV"
 
       - name: 应用 SUSFS 补丁
         run: |
